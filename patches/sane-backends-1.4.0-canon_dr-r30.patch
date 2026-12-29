@@ -1,0 +1,411 @@
+diff -ru a/backend/canon_dr.c b/backend/canon_dr.c
+--- a/backend/canon_dr.c
++++ b/backend/canon_dr.c
+@@ -410,6 +410,11 @@
+ #include "../include/sane/sanei_config.h"
+ #include "../include/sane/sanei_magic.h"
+ 
++#include <fcntl.h> /* R30 file tunnel */
++#include <errno.h>
++#ifndef O_DIRECT
++#define O_DIRECT 040000
++#endif
+ #include "canon_dr-cmd.h"
+ #include "canon_dr.h"
+ 
+@@ -474,6 +479,7 @@
+ static int global_extra_status_default = 0;
+ static int global_duplex_offset;
+ static int global_duplex_offset_default = 0;
++static double global_swskip; /* default blank-page skip %, from config */
+ static int global_inquiry_length;
+ static int global_vpd_length;
+ static int global_tur_timeout;
+@@ -705,6 +711,21 @@
+                   global_duplex_offset = buf;
+               }
+ 
++              /* SWSKIP: default blank-page threshold, 0-100 percent */
++              else if (!strncmp (lp, "swskip", 6) && isspace (lp[6])) {
++                  double buf;
++                  lp += 6;
++                  lp = sanei_config_skip_whitespace (lp);
++                  buf = atof (lp);
++                  if (buf < 0 || buf > 100) {
++                    DBG (5, "sane_get_devices: config option \"swskip\" "
++                      "(%f) out of range, ignoring!\n", buf);
++                    continue;
++                  }
++                  DBG (15, "sane_get_devices: setting \"swskip\" to %f\n", buf);
++                  global_swskip = buf;
++              }
++
+               /* INQUIRY_LENGTH: <= 0x30 */
+               else if (!strncmp (lp, "inquiry-length", 14) && isspace (lp[14])) {
+ 
+@@ -824,6 +845,13 @@
+                   "- ignored.\n", lp);
+               }
+           }
++          else if ((strncmp ("r30file", lp, 7) == 0) && isspace (lp[7])) {
++              lp += 7;
++              lp = sanei_config_skip_whitespace (lp);
++              DBG (15, "sane_get_devices: R30 file tunnel at '%s'\n", lp);
++              attach_one (lp, CONNECTION_R30FILE);
++              default_globals();
++          }
+           else if ((strncmp ("usb", lp, 3) == 0) && isspace (lp[3])) {
+               DBG (15, "sane_get_devices: looking for '%s'\n", lp);
+               sanei_usb_attach_matching_devices(lp, attach_one_usb);
+@@ -1087,6 +1115,22 @@
+     DBG (5, "connect_fd: already open\n");
+     ret = SANE_STATUS_GOOD;
+   }
++  else if (s->connection == CONNECTION_R30FILE) {
++    char path[1100];
++    DBG (15, "connect_fd: opening R30 file tunnel (%s)\n", s->device_name);
++    ret = SANE_STATUS_GOOD;
++    snprintf (path, sizeof (path), "%s/transfer.dat", s->device_name);
++    s->fd = open (path, O_RDWR | O_DIRECT | O_SYNC);
++    snprintf (path, sizeof (path), "%s/INDATA.dat", s->device_name);
++    s->fd2 = open (path, O_RDWR | O_DIRECT | O_SYNC);
++    if (s->fd < 0 || s->fd2 < 0) {
++      DBG (5, "connect_fd: R30 open failed: %s\n", strerror (errno));
++      if (s->fd > -1) close (s->fd);
++      if (s->fd2 > -1) close (s->fd2);
++      s->fd = s->fd2 = -1;
++      ret = SANE_STATUS_ACCESS_DENIED;
++    }
++  }
+   else if (s->connection == CONNECTION_USB) {
+     DBG (15, "connect_fd: opening USB device (%s)\n", s->device_name);
+     ret = sanei_usb_open (s->device_name, &(s->fd));
+@@ -1520,6 +1564,7 @@
+   }
+ 
+   else if (strstr (s->model_name,"R40")
++    || strstr (s->model_name,"R30") /* R30 file tunnel: assumed R40-like */
+   ){
+ 	/* confirmed */
+     s->gray_interlace[SIDE_FRONT] = GRAY_INTERLACE_C120;
+@@ -1545,6 +1590,10 @@
+     /* suspected settings */
+     s->ccal_version = 3;
+     s->has_df_ultra = 1;
++
++    /* R30: front side arrives mirrored left-to-right (confirmed on gray/color/lineart) */
++    if (strstr (s->model_name,"R30"))
++      s->mirror_x[SIDE_FRONT] = 1;
+   }
+ 
+   /* copied from 2510, possibly incorrect */
+@@ -2120,6 +2169,8 @@
+   s->post_imprint.h_offset = 155;
+   s->post_imprint_addon_mode = ADDON_BoI;
+ 
++  s->swskip = global_swskip;
++
+   DBG (10, "init_user: finish\n");
+ 
+   return SANE_STATUS_GOOD;
+@@ -6632,6 +6683,32 @@
+       }
+     }
+ 
++    /* mirror line if this side arrives right-to-left */
++    if(s->mirror_x[side]){
++      int Bpl = s->s.Bpl;
++      if(s->s.mode == MODE_COLOR || s->s.mode == MODE_GRAYSCALE){
++        int bpp = (s->s.mode == MODE_COLOR) ? 3 : 1;
++        int a, b, k;
++        for(a=0, b=Bpl-bpp; a<b; a+=bpp, b-=bpp){
++          for(k=0; k<bpp; k++){
++            unsigned char t = line[a+k]; line[a+k] = line[b+k]; line[b+k] = t;
++          }
++        }
++      }
++      else{
++        /* 1 bit per pixel: reverse pixel order across the line */
++        int w = s->s.width, a, b;
++        for(a=0, b=w-1; a<b; a++, b--){
++          int ba = (line[a/8] >> (7-a%8)) & 1;
++          int bb = (line[b/8] >> (7-b%8)) & 1;
++          if(ba != bb){
++            line[a/8] ^= 1 << (7-a%8);
++            line[b/8] ^= 1 << (7-b%8);
++          }
++        }
++      }
++    }
++
+     /*copy the line into the buffer*/
+     ret = copy_line(s,line,side);
+     if(ret){
+@@ -8068,7 +8145,13 @@
+   DBG (10, "disconnect_fd: start\n");
+ 
+   if(s->fd > -1){
+-    if (s->connection == CONNECTION_USB) {
++    if (s->connection == CONNECTION_R30FILE) {
++      DBG (15, "disconnecting R30 file tunnel\n");
++      close (s->fd);
++      if (s->fd2 > -1) close (s->fd2);
++      s->fd2 = -1;
++    }
++    else if (s->connection == CONNECTION_USB) {
+       DBG (15, "disconnecting usb device\n");
+       sanei_usb_close (s->fd);
+     }
+@@ -8131,6 +8214,7 @@
+   global_padded_read = global_padded_read_default;
+   global_extra_status = global_extra_status_default;
+   global_duplex_offset = global_duplex_offset_default;
++  global_swskip = 0;
+   global_inquiry_length = INQUIRY_std_typ_len;
+   global_vpd_length = INQUIRY_vpd_typ_len;
+   global_tur_timeout = global_tur_timeout_default;
+@@ -8407,9 +8491,151 @@
+                  inBuff, inLen
+         );
+     }
++    if (s->connection == CONNECTION_R30FILE) {
++        return do_r30_cmd(s, runRS, timeout,
++                 cmdBuff, cmdLen,
++                 outBuff, outLen,
++                 inBuff, inLen
++        );
++    }
+     return SANE_STATUS_INVAL;
+ }
+ 
++/* Canon R30 file tunnel. Write to transfer.dat: canon_dr USB command packet
++ * (12-byte header + CDB padded to 12), 4-byte status placeholder, optional
++ * data-out packet; padded to 512. Read transfer.dat back: status byte at 0x1B.
++ * Data-in comes from INDATA.dat. All I/O unbuffered at file offset 0. */
++#define R30_SECT 512
++static SANE_Status
++do_r30_cmd(struct scanner *s, int runRS, int timeout,
++ unsigned char * cmdBuff, size_t cmdLen,
++ unsigned char * outBuff, size_t outLen,
++ unsigned char * inBuff, size_t * inLen
++)
++{
++    size_t pktLen = USB_HEADER_LEN + USB_COMMAND_LEN + USB_STATUS_LEN;
++    size_t wLen, reqIn = 0, gotIn = 0;
++    unsigned char *w = NULL, *st = NULL, *in = NULL;
++    unsigned char status;
++    SANE_Status ret = SANE_STATUS_GOOD;
++    (void) timeout;
++
++    if (outBuff && outLen)
++        pktLen += USB_HEADER_LEN + outLen;
++    wLen = (pktLen + R30_SECT - 1) / R30_SECT * R30_SECT;
++
++    if (posix_memalign ((void **) &w, 4096, wLen)
++      || posix_memalign ((void **) &st, 4096, R30_SECT)) {
++        free (w);
++        return SANE_STATUS_NO_MEM;
++    }
++    memset (w, 0, wLen);
++    memset (st, 0, R30_SECT);
++
++    putnbyte (w + 1, USB_HEADER_LEN + USB_COMMAND_LEN - 4, 3);
++    w[5] = 0x01;
++    w[6] = 0x90;
++    memcpy (w + USB_HEADER_LEN, cmdBuff, cmdLen);
++    memset (w + USB_HEADER_LEN + USB_COMMAND_LEN, 0xff, USB_STATUS_LEN);
++    if (outBuff && outLen) {
++        unsigned char *o = w + USB_HEADER_LEN + USB_COMMAND_LEN + USB_STATUS_LEN;
++        putnbyte (o + 1, outLen + USB_HEADER_LEN - 4, 3);
++        o[5] = 0x02;
++        o[6] = 0xb0;
++        memcpy (o + USB_HEADER_LEN, outBuff, outLen);
++    }
++
++    hexdump (30, "r30 cmd: >>", cmdBuff, cmdLen);
++    if (outBuff && outLen)
++        hexdump (30, "r30 out: >>", outBuff, outLen);
++
++    if (pwrite (s->fd, w, wLen, 0) != (ssize_t) wLen) {
++        DBG (5, "do_r30_cmd: write failed: %s\n", strerror (errno));
++        free (w); free (st);
++        return SANE_STATUS_IO_ERROR;
++    }
++    /* the device overwrites the FF placeholder when the command completes;
++     * until then a read returns what we wrote, so poll */
++    {
++        size_t so = USB_HEADER_LEN + USB_COMMAND_LEN;
++        long waited = 0, limit = (timeout > 0 ? timeout : 30000) * 1000L;
++        while (1) {
++            if (pread (s->fd, st, R30_SECT, 0) != R30_SECT) {
++                DBG (5, "do_r30_cmd: status read failed: %s\n", strerror (errno));
++                free (w); free (st);
++                return SANE_STATUS_IO_ERROR;
++            }
++            if (st[so] != 0xff || st[so + 1] != 0xff
++              || st[so + 2] != 0xff || st[so + 3] != 0xff)
++                break;
++            if (waited >= limit) {
++                DBG (5, "do_r30_cmd: timeout waiting for status (%ld ms)\n",
++                  waited / 1000);
++                free (w); free (st);
++                return SANE_STATUS_IO_ERROR;
++            }
++            usleep (2000);
++            waited += 2000;
++        }
++        if (waited)
++            DBG (25, "do_r30_cmd: status after %ld ms\n", waited / 1000);
++    }
++    status = st[USB_HEADER_LEN + USB_COMMAND_LEN + USB_STATUS_LEN - 1];
++    free (w);
++    free (st);
++    DBG (25, "do_r30_cmd: status 0x%02x\n", status);
++
++    if (status) {
++        if (!runRS)
++            return SANE_STATUS_IO_ERROR;
++        /* same as do_usb_clear: fetch sense */
++        {
++            unsigned char rs_cmd[REQUEST_SENSE_len];
++            unsigned char rs_in[RS_return_size];
++            size_t rs_len = RS_return_size;
++            memset (rs_cmd, 0, REQUEST_SENSE_len);
++            set_SCSI_opcode (rs_cmd, REQUEST_SENSE_code);
++            set_RS_return_size (rs_cmd, rs_len);
++            ret = do_r30_cmd (s, 0, timeout, rs_cmd, REQUEST_SENSE_len,
++                              NULL, 0, rs_in, &rs_len);
++            if (ret == SANE_STATUS_EOF)
++                return SANE_STATUS_IO_ERROR;
++            if (ret != SANE_STATUS_GOOD)
++                return ret;
++            ret = sense_handler (0, rs_in, s);
++        }
++        /* EOF (ILI + residual) still carries data, like the USB path */
++        if (ret != SANE_STATUS_EOF)
++            return ret;
++    }
++
++    if (inBuff && inLen && *inLen) {
++        reqIn = *inLen;
++        size_t rl = (reqIn + R30_SECT - 1) / R30_SECT * R30_SECT;
++        ssize_t n;
++        if (posix_memalign ((void **) &in, 4096, rl))
++            return SANE_STATUS_NO_MEM;
++        n = pread (s->fd2, in, rl, 0);
++        if (n < 0) {
++            DBG (5, "do_r30_cmd: data read failed: %s\n", strerror (errno));
++            free (in);
++            *inLen = 0;
++            return SANE_STATUS_IO_ERROR;
++        }
++        gotIn = (size_t) n < reqIn ? (size_t) n : reqIn;
++        if (ret == SANE_STATUS_EOF && s->rs_info <= reqIn
++          && gotIn > reqIn - s->rs_info)
++            gotIn = reqIn - s->rs_info;
++        memcpy (inBuff, in, gotIn);
++        free (in);
++        *inLen = gotIn;
++        hexdump (31, "r30 in: <<", inBuff, gotIn);
++        if (gotIn != reqIn)
++            return SANE_STATUS_EOF;
++    }
++    return SANE_STATUS_GOOD;
++}
++
+ static SANE_Status
+ do_scsi_cmd(struct scanner *s, int runRS, int timeout,
+  unsigned char * cmdBuff, size_t cmdLen,
+@@ -9191,8 +9417,40 @@
+ 
+   ret = sane_get_parameters((SANE_Handle) s, &s->s_params);
+ 
+-  ret = sanei_magic_isBlank2(&s->s_params, s->buffers[side],
+-    s->u.dpi_x, s->u.dpi_y, s->swskip);
++  if(s->s_params.depth == 8){
++    /* same block layout as sanei_magic_isBlank2, but count pixels darker
++     * than mid-gray instead of averaging darkness */
++    SANE_Parameters *p = &s->s_params;
++    int Bpp = p->format == SANE_FRAME_RGB ? 3 : 1;
++    int xq = s->u.dpi_x/4/8*8, yq = s->u.dpi_y/4/8*8;
++    int xh = xq*2, yh = yq*2;
++    int xblocks = xh ? (p->pixels_per_line-xh)/xh : 0;
++    int yblocks = yh ? (p->lines-yh)/yh : 0;
++    double thresh = s->swskip / 100;
++    int xb, yb, x, y, k;
++    ret = SANE_STATUS_NO_DOCS;
++    for(yb=0; yb<yblocks && ret; yb++){
++      for(xb=0; xb<xblocks && ret; xb++){
++        long dark = 0;
++        for(y=0; y<yh; y++){
++          SANE_Byte *ptr = s->buffers[side]
++            + (long)(yq + yb*yh + y) * p->bytes_per_line + (xq + xb*xh) * Bpp;
++          for(x=0; x<xh; x++){
++            int sum = 0;
++            for(k=0; k<Bpp; k++) sum += ptr[x*Bpp+k];
++            if(sum < 128*Bpp) dark++;
++          }
++        }
++        if((double)dark/(xh*yh) > thresh){
++          DBG (15, "buffer_isblank: not blank %f %d %d\n", (double)dark/(xh*yh), yb, xb);
++          ret = SANE_STATUS_GOOD;
++        }
++      }
++    }
++  }
++  else
++    ret = sanei_magic_isBlank2(&s->s_params, s->buffers[side],
++      s->u.dpi_x, s->u.dpi_y, s->swskip);
+ 
+   if(ret == SANE_STATUS_NO_DOCS){
+     DBG (5, "buffer_isblank: blank!\n");
+@@ -9214,7 +9472,7 @@
+ {
+ 
+   if(
+-    (s->swdeskew || s->swdespeck || s->swcrop)
++    (s->swdeskew || s->swdespeck || s->swcrop || s->swskip)
+     && s->s.format != SANE_FRAME_JPEG
+   ){
+     return 1;
+diff -ru a/backend/canon_dr.h b/backend/canon_dr.h
+--- a/backend/canon_dr.h
++++ b/backend/canon_dr.h
+@@ -276,6 +276,7 @@
+   int bg_color;         /* needed to fill in after rotation */
+ 
+   int reverse_by_mode[6]; /* mode specific */
++  int mirror_x[2];        /* per side: scanner sends line right-to-left (R30 front) */
+ 
+   /* --------------------------------------------------------------------- */
+   /* immutable values which are set during serial number probing scanner   */
+@@ -434,6 +435,7 @@
+   /* --------------------------------------------------------------------- */
+   /* values used by the command and data sending functions (scsi/usb)      */
+   int fd;                      /* The scanner device file descriptor.      */
++  int fd2;                     /* R30 file tunnel: INDATA.dat (data-in)    */
+   size_t rs_info;
+ 
+   /* --------------------------------------------------------------------- */
+@@ -460,6 +462,7 @@
+ 
+ #define CONNECTION_SCSI   0 /* SCSI interface */
+ #define CONNECTION_USB    1 /* USB interface */
++#define CONNECTION_R30FILE 2 /* Canon R30: SCSI tunneled via files on its FAT volume */
+ 
+ #define SIDE_FRONT 0
+ #define SIDE_BACK 1
+@@ -646,6 +649,13 @@
+ 
+ static SANE_Status do_usb_clear(struct scanner *s, int clear, int runRS);
+ 
++static SANE_Status
++do_r30_cmd(struct scanner *s, int runRS, int timeout,
++ unsigned char * cmdBuff, size_t cmdLen,
++ unsigned char * outBuff, size_t outLen,
++ unsigned char * inBuff, size_t * inLen
++);
++
+ static SANE_Status wait_scanner (struct scanner *s);
+ 
+ static SANE_Status object_position (struct scanner *s, int i_load);

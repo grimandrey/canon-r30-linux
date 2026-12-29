@@ -1,0 +1,99 @@
+#!/bin/bash
+# Scan everything in the Canon R30 feeder into one PDF.
+# Usage: r30-scan-pdf [options] [output.pdf]
+#   --bw | --gray | --color   mode (default: --bw, black & white)
+#   --dpi N                   100|150|200|240|300|400|600 (default 400)
+#   --threshold N             B&W cutoff 0-255, higher = darker/bolder (default 140)
+#   --simplex                 front side only (default: duplex)
+#   --skip-blank PCT          blank-side threshold in % (default from canon_dr.conf: 2)
+#   --keep-blank              keep blank sides
+#   --ocr                     make the PDF searchable (needs tesseract on PATH)
+#   --dir DIR                 folder for automatically named files (default ~/Documents/Scans)
+# Default output: DIR/scan_YYYY-MM-DD_HHMMSS.pdf
+# Needs: ImageMagick (convert), poppler-utils (pdfunite).
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/r30-env.sh"
+
+mode=Lineart; dpi=400; thresh=140; source="ADF Duplex"; skip=(); out=""; ocr=0
+dir="$HOME/Documents/Scans"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --bw) mode=Lineart ;;
+    --gray) mode=Gray ;;
+    --color) mode=Color ;;
+    --dpi) dpi="$2"; shift ;;
+    --threshold) thresh="$2"; shift ;;
+    --simplex) source="ADF Front" ;;
+    --skip-blank) skip=(--swskip "$2"); shift ;;
+    --keep-blank) skip=(--swskip 0) ;;
+    --ocr) ocr=1 ;;
+    --dir) dir="$2"; shift ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    -*) echo "unknown option: $1" >&2; exit 2 ;;
+    *) out="$1" ;;
+  esac
+  shift
+done
+
+if ! vol=$(r30_vol); then
+  echo "Scanner not found (no ONTOUCHLITE drive with transfer.dat). Is the R30 plugged in and on?" >&2
+  exit 1
+fi
+if [ "$ocr" = 1 ] && ! command -v tesseract >/dev/null; then
+  echo "--ocr needs tesseract (e.g. apt install tesseract-ocr)" >&2; exit 1
+fi
+if [ -z "$out" ]; then
+  mkdir -p "$dir"; out="$dir/scan_$(date +%F_%H%M%S).pdf"
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+extra=()
+[ "$mode" = Lineart ] && extra=(--threshold "$thresh")
+case "$mode" in
+  Lineart) comp=(-compress Group4) ;;
+  *)       comp=(-compress JPEG -quality 85) ;;
+esac
+
+plain() {
+  nice -n 19 convert -units PixelsPerInch -density "$dpi" "$1" "${comp[@]}" "$1.pdf" && rm -f "$1"
+}
+# convert each page as soon as the scanner finishes it, so PDF building overlaps scanning
+conv() {
+  if [ "$ocr" = 1 ]; then
+    local img=$1
+    if [ "$mode" = Lineart ]; then
+      # tesseract can misread a raw PBM whose first data byte looks like whitespace: use PNG
+      nice -n 19 convert "$1" "$1.png" && img=$1.png
+    else
+      # tesseract embeds JPEG input as-is, so compress first
+      nice -n 19 convert -units PixelsPerInch -density "$dpi" "$1" -quality 85 "$1.jpg" && img=$1.jpg
+    fi
+    if OMP_THREAD_LIMIT=1 nice -n 19 tesseract "$img" "$1" --dpi "$dpi" pdf 2>/dev/null; then
+      rm -f "$1" "$1.png" "$1.jpg"; return
+    fi
+    rm -f "$1.png" "$1.jpg"
+  fi
+  plain "$1"   # no OCR, or OCR failed: keep the page anyway
+}
+
+echo "Scanning: $mode, ${dpi} dpi, $source ..."
+{ "$R30_HOME/scripts/r30-scanimage" -d "canon_dr:$vol" --source "$source" --mode "$mode" \
+    --resolution "$dpi" "${extra[@]}" "${skip[@]}" --format=pnm \
+    --batch="$tmp/p%03d.pnm" --batch-print \
+    2> >(grep --line-buffered -vE '^(Scanning page|Scanning infinity)' >&2) || true; } |
+{
+  while read -r f; do
+    while [ "$(jobs -rp | wc -l)" -ge 3 ]; do wait -n; done
+    conv "$f" &
+  done
+  wait
+}
+
+shopt -s nullglob
+pages=("$tmp"/p*.pnm.pdf)
+left=("$tmp"/p*.pnm)
+if [ ${#left[@]} -gt 0 ]; then echo "Failed to convert ${#left[@]} page(s)." >&2; exit 1; fi
+if [ ${#pages[@]} -eq 0 ]; then echo "No pages scanned (feeder empty?)." >&2; exit 1; fi
+pdfunite "${pages[@]}" "$out"
+echo "Saved ${#pages[@]} page(s) to $out"

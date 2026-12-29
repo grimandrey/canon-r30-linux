@@ -1,0 +1,17 @@
+#!/bin/bash
+# Opens the scanner window when the R30 is switched on (its ONTOUCHLITE drive appears).
+# Start it from your desktop's autostart (see README).
+source "$(dirname "$(readlink -f "$0")")/r30-env.sh"
+GUI=$R30_HOME/scripts/r30-scanner-gui.py
+was=0; r30_vol >/dev/null && was=1     # already on at login: don't pop up
+while sleep 2; do
+  if r30_vol >/dev/null; then
+    if [ "$was" = 0 ]; then
+      was=1
+      pgrep -f 'python3 .*r30-scanner-gui\.py' >/dev/null \
+        || setsid /usr/bin/python3 "$GUI" >/dev/null 2>&1 &
+    fi
+  else
+    was=0
+  fi
+done

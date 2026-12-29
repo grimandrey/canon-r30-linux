@@ -1,0 +1,7 @@
+/build/
+/install/
+*.tar.gz
+*.pnm
+*.pdf
+*.png
+__pycache__/
